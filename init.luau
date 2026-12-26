@@ -98,11 +98,21 @@ for idx, item in ipairs(steps) do
         Size = UDim2.new(idx / #steps, 0, 1, 0)
     }):Play()
 
+    local url = REPO_BASE .. item.File .. "?t=" .. tostring(os.time())
     local ok, mod = pcall(function()
-        return loadstring(game:HttpGet(REPO_BASE .. item.File))()
+        local src = game:HttpGet(url)
+        local fn, compErr = loadstring(src)
+        if not fn then
+            error("Compile error " .. item.File .. ": " .. tostring(compErr))
+        end
+        return fn()
     end)
-    if ok and mod then
-        _G.KoplingtifyModules[item.Key] = mod
+    if ok then
+        if mod then
+            _G.KoplingtifyModules[item.Key] = mod
+        end
+    else
+        warn("[Koplingtify Loader] " .. tostring(mod))
     end
 end
 

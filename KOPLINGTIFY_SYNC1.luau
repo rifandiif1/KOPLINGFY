@@ -1066,32 +1066,37 @@ end
 
 local function findSound()
     local best, bestScore = nil, -1
-    local roots = { workspace, game:GetService("SoundService"), player }
+    local roots = { workspace }
+    local okSs, ss = pcall(function() return game:GetService("SoundService") end)
+    if okSs and ss then table.insert(roots, ss) end
+    if player then table.insert(roots, player) end
     for _, root in ipairs(roots) do
-        if root then
-            local ok, descendants = pcall(function()
-                return root:GetDescendants()
-            end)
-            if ok and descendants then
-                for _, obj in ipairs(descendants) do
-                    local okObj, isValid = pcall(function()
-                        return obj:IsA("Sound")
-                            and obj.IsPlaying
-                            and obj.SoundId ~= ""
-                            and (obj.Volume > 0 or (isMutedLocally and obj == activeSound))
-                            and (obj.TimeLength == 0 or obj.TimeLength > 15)
+        local ok, descendants = pcall(function()
+            return root:GetDescendants()
+        end)
+        if ok and descendants then
+            for _, obj in ipairs(descendants) do
+                if obj:IsA("Sound") then
+                    local okObj, isValid, vol, len = pcall(function()
+                        local isPlaying = obj.IsPlaying or obj.Playing
+                        if not isPlaying or obj.SoundId == "" then
+                            return false, 0, 0
+                        end
+                        local v = (obj == activeSound and isMutedLocally) and originalVolume or obj.Volume
+                        if v <= 0 and not (isMutedLocally and obj == activeSound) then
+                            return false, 0, 0
+                        end
+                        local l = tonumber(obj.TimeLength) or 0
+                        if l > 0 and l <= 15 then
+                            return false, 0, 0
+                        end
+                        return true, tonumber(v) or 0, l
                     end)
                     if okObj and isValid then
-                        local okMeta, vol, len = pcall(function()
-                            local v = (obj == activeSound and isMutedLocally) and originalVolume or obj.Volume
-                            return v, obj.TimeLength
-                        end)
-                        if okMeta then
-                            -- Prioritaskan Sound yang sudah termuat sebagai lagu (> 15s) agar SFX pendek tidak membajak scan
-                            local score = (len > 15 and 100 or 0) + (tonumber(vol) or 0)
-                            if score > bestScore then
-                                best, bestScore = obj, score
-                            end
+                        -- Prioritaskan Sound yang sudah termuat sebagai lagu (> 15s) agar SFX pendek tidak membajak scan
+                        local score = (len > 15 and 100 or 0) + vol
+                        if score > bestScore then
+                            best, bestScore = obj, score
                         end
                     end
                 end
@@ -1449,6 +1454,7 @@ local ScanState = {
     lastRetryAt = 0,
     soundIdChangedConn = nil,
     scanWakeFlag = false,
+    lastWarnAt = 0,
 }
 
 local function disconnectSoundWatcher()
@@ -1571,7 +1577,7 @@ end
 
 task.spawn(function()
     while isAlive and gui.Parent do
-        local okLoop = pcall(function()
+        local okLoop, loopErr = pcall(function()
             local sound = findSound()
             local currentId = sound and tostring(sound.SoundId or "") or ""
             local currentKey = sound and normalizeSoundKey(currentId) or ""
@@ -1615,6 +1621,10 @@ task.spawn(function()
 
         -- Loop tidak akan pernah mati diam-diam walaupun terjadi error sementara di Roblox
         if not okLoop then
+            if (os.clock() - ScanState.lastWarnAt) > 5 then
+                ScanState.lastWarnAt = os.clock()
+                warn("[Koplingtify Scan Error] " .. tostring(loopErr))
+            end
             task.wait(0.5)
         elseif ScanState.scanWakeFlag then
             ScanState.scanWakeFlag = false
