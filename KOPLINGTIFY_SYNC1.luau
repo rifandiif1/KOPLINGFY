@@ -1066,7 +1066,7 @@ end
 
 local function findSound()
     local best, bestScore = nil, -1
-    local roots = { workspace, SoundService, player }
+    local roots = { workspace, game:GetService("SoundService"), player }
     for _, root in ipairs(roots) do
         if root then
             local ok, descendants = pcall(function()
@@ -1440,19 +1440,21 @@ local function getInGameMusicGuiTitle()
     return guiTitle, guiArtist
 end
 
-local productInfoCache = {}
-local activeSoundKey = ""
-local lastGuiSig = ""
-local lastSoundName = ""
-local lastScanFailed = false
-local lastRetryAt = 0
-local soundIdChangedConn = nil
-local scanWakeFlag = false
+local ScanState = {
+    productInfoCache = {},
+    activeSoundKey = "",
+    lastGuiSig = "",
+    lastSoundName = "",
+    lastScanFailed = false,
+    lastRetryAt = 0,
+    soundIdChangedConn = nil,
+    scanWakeFlag = false,
+}
 
 local function disconnectSoundWatcher()
-    if soundIdChangedConn then
-        pcall(function() soundIdChangedConn:Disconnect() end)
-        soundIdChangedConn = nil
+    if ScanState.soundIdChangedConn then
+        pcall(function() ScanState.soundIdChangedConn:Disconnect() end)
+        ScanState.soundIdChangedConn = nil
     end
 end
 
@@ -1460,22 +1462,22 @@ local function attachSoundWatcher(sound)
     disconnectSoundWatcher()
     if not sound then return end
     pcall(function()
-        soundIdChangedConn = sound:GetPropertyChangedSignal("SoundId"):Connect(function()
-            scanWakeFlag = true
+        ScanState.soundIdChangedConn = sound:GetPropertyChangedSignal("SoundId"):Connect(function()
+            ScanState.scanWakeFlag = true
         end)
     end)
 end
 
 local function getCachedAssetName(assetId)
     if not assetId then return "" end
-    local cached = productInfoCache[assetId]
+    local cached = ScanState.productInfoCache[assetId]
     if cached ~= nil then return cached end
     local info = safeCall(function()
         return MarketplaceService:GetProductInfo(assetId, Enum.InfoType.Asset)
     end)
     local name = (info and info.Name) and tostring(info.Name) or ""
     if name ~= "" then
-        productInfoCache[assetId] = name
+        ScanState.productInfoCache[assetId] = name
     end
     return name
 end
@@ -1483,10 +1485,10 @@ end
 local function triggerSongScan(sound, currentId, currentKey, guiTitleNow, guiArtistNow, isGuiUpdate)
     activeSound = sound
     activeSoundId = currentId
-    activeSoundKey = currentKey
-    lastGuiSig = guiTitleNow .. "\1" .. guiArtistNow
-    lastSoundName = tostring(sound.Name or "")
-    lastScanFailed = false
+    ScanState.activeSoundKey = currentKey
+    ScanState.lastGuiSig = guiTitleNow .. "\1" .. guiArtistNow
+    ScanState.lastSoundName = tostring(sound.Name or "")
+    ScanState.lastScanFailed = false
     overlayLastKey = ""
 
     attachSoundWatcher(sound)
@@ -1527,7 +1529,7 @@ local function triggerSongScan(sound, currentId, currentKey, guiTitleNow, guiArt
             local targetId = currentId
             local guiTitle, guiArtist = getInGameMusicGuiTitle()
             if scanToken ~= thisToken then return end
-            lastGuiSig = guiTitle .. "\1" .. guiArtist
+            ScanState.lastGuiSig = guiTitle .. "\1" .. guiArtist
 
             local rawName = (sound.Name ~= "Sound" and sound.Name ~= "Hawk909LocalAudio") and sound.Name or ""
             local assetId = tonumber(targetId and targetId:match("%d+"))
@@ -1557,8 +1559,8 @@ local function triggerSongScan(sound, currentId, currentKey, guiTitleNow, guiArt
                 searchBox.Text = displayQuery
                 doSearch(displayQuery, { guiTitle, cleanedRaw, aggressiveRaw, rawName })
             else
-                lastScanFailed = true
-                lastRetryAt = os.clock() + 2.5
+                ScanState.lastScanFailed = true
+                ScanState.lastRetryAt = os.clock() + 2.5
                 searchBox.Text = ""
                 status.Text = "Audio ID: " .. tostring(assetId or "Custom") .. " (Cari manual)"
                 updateDisplayedLyric("", "Judul lagu tidak terdeteksi.", "", "", "", false)
@@ -1579,11 +1581,11 @@ task.spawn(function()
             if sound then
                 local soundName = tostring(sound.Name or "")
                 local isNewSound = (sound ~= activeSound)
-                local isNewId = (currentKey ~= activeSoundKey)
+                local isNewId = (currentKey ~= ScanState.activeSoundKey)
                 -- Deteksi juga jika lagu berganti lewat MusicGUI atau nama Sound (meskipun Sound object & SoundId sama!)
-                local isNewGui = (guiTitle ~= "" and guiSig ~= lastGuiSig)
-                local isNewName = (not isNewSound and soundName ~= "" and soundName ~= "Sound" and soundName ~= "Hawk909LocalAudio" and soundName ~= lastSoundName)
-                local shouldRetry = (lastScanFailed and os.clock() >= lastRetryAt)
+                local isNewGui = (guiTitle ~= "" and guiSig ~= ScanState.lastGuiSig)
+                local isNewName = (not isNewSound and soundName ~= "" and soundName ~= "Sound" and soundName ~= "Hawk909LocalAudio" and soundName ~= ScanState.lastSoundName)
+                local shouldRetry = (ScanState.lastScanFailed and os.clock() >= ScanState.lastRetryAt)
 
                 if isNewSound or isNewId or isNewGui or isNewName or shouldRetry then
                     triggerSongScan(sound, currentId, currentKey, guiTitle, guiArtist, isNewGui and not isNewSound and not isNewId)
@@ -1593,13 +1595,14 @@ task.spawn(function()
                 disconnectSoundWatcher()
                 overlayStop()
                 scanToken += 1
-                activeSound, activeSoundId, activeSoundKey = nil, nil, ""
+                activeSound, activeSoundId = nil, nil
+                ScanState.activeSoundKey = ""
                 activeItem = nil
                 lyrics = {}
                 currentIndex = 0
-                lastGuiSig = ""
-                lastSoundName = ""
-                lastScanFailed = false
+                ScanState.lastGuiSig = ""
+                ScanState.lastSoundName = ""
+                ScanState.lastScanFailed = false
                 status.Text = "Menunggu musik diputar..."
                 progBarFill.Size = UDim2.new(0, 0, 1, 0)
                 islandProgFill.Size = UDim2.new(0, 0, 1, 0)
@@ -1613,8 +1616,8 @@ task.spawn(function()
         -- Loop tidak akan pernah mati diam-diam walaupun terjadi error sementara di Roblox
         if not okLoop then
             task.wait(0.5)
-        elseif scanWakeFlag then
-            scanWakeFlag = false
+        elseif ScanState.scanWakeFlag then
+            ScanState.scanWakeFlag = false
             task.wait(0.1)
         else
             task.wait(0.45)
