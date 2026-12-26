@@ -1046,16 +1046,41 @@ pcall(function()
     end)
 end)
 
+local function normalizeSoundKey(soundId)
+    local s = tostring(soundId or "")
+    local digits = s:match("%d+")
+    return digits or s
+end
+
 local function findSound()
-    local best, bestVolume = nil, -1
-    local roots = {workspace, game:GetService("SoundService"), player}
+    local best, bestScore = nil, -1
+    local roots = { workspace, SoundService, player }
     for _, root in ipairs(roots) do
-        for _, obj in ipairs(root:GetDescendants()) do
-            if obj:IsA("Sound") and obj.IsPlaying and obj.SoundId ~= "" and (obj.Volume > 0 or (isMutedLocally and obj == activeSound)) then
-                if obj.TimeLength == 0 or obj.TimeLength > 15 then
-                    local vol = (obj == activeSound and isMutedLocally) and originalVolume or obj.Volume
-                    if vol > bestVolume then
-                        best, bestVolume = obj, vol
+        if root then
+            local ok, descendants = pcall(function()
+                return root:GetDescendants()
+            end)
+            if ok and descendants then
+                for _, obj in ipairs(descendants) do
+                    local okObj, isValid = pcall(function()
+                        return obj:IsA("Sound")
+                            and obj.IsPlaying
+                            and obj.SoundId ~= ""
+                            and (obj.Volume > 0 or (isMutedLocally and obj == activeSound))
+                            and (obj.TimeLength == 0 or obj.TimeLength > 15)
+                    end)
+                    if okObj and isValid then
+                        local okMeta, vol, len = pcall(function()
+                            local v = (obj == activeSound and isMutedLocally) and originalVolume or obj.Volume
+                            return v, obj.TimeLength
+                        end)
+                        if okMeta then
+                            -- Prioritaskan Sound yang sudah termuat sebagai lagu (> 15s) agar SFX pendek tidak membajak scan
+                            local score = (len > 15 and 100 or 0) + (tonumber(vol) or 0)
+                            if score > bestScore then
+                                best, bestScore = obj, score
+                            end
+                        end
                     end
                 end
             end
@@ -1388,100 +1413,202 @@ local function getInGameMusicGuiTitle()
         if pGui and pGui:FindFirstChild("MusicGUI") then
             local mName = pGui.MusicGUI:FindFirstChild("MusicName")
             if mName and mName:IsA("TextLabel") then
-                guiTitle = mName.Text
+                guiTitle = tostring(mName.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
                 local sArtist = mName:FindFirstChild("ArtistName")
-                if sArtist and sArtist:IsA("TextLabel") then guiArtist = sArtist.Text end
+                if sArtist and sArtist:IsA("TextLabel") then
+                    guiArtist = tostring(sArtist.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                end
             end
         end
     end)
-    if guiTitle:lower() == "label" or guiTitle:lower() == "text" or guiTitle:lower() == "song_name" then guiTitle = "" end
-    if guiArtist:lower() == "label" or guiArtist:lower() == "text" or guiArtist:lower() == "artistname" or guiArtist:lower() == "artist_name" then guiArtist = "" end
+    local tLow = guiTitle:lower()
+    local aLow = guiArtist:lower()
+    if tLow == "label" or tLow == "text" or tLow == "song_name" or tLow == "loading..." then guiTitle = "" end
+    if aLow == "label" or aLow == "text" or aLow == "artistname" or aLow == "artist_name" then guiArtist = "" end
     return guiTitle, guiArtist
+end
+
+local productInfoCache = {}
+local activeSoundKey = ""
+local lastGuiSig = ""
+local lastSoundName = ""
+local lastScanFailed = false
+local lastRetryAt = 0
+local soundIdChangedConn = nil
+local scanWakeFlag = false
+
+local function disconnectSoundWatcher()
+    if soundIdChangedConn then
+        pcall(function() soundIdChangedConn:Disconnect() end)
+        soundIdChangedConn = nil
+    end
+end
+
+local function attachSoundWatcher(sound)
+    disconnectSoundWatcher()
+    if not sound then return end
+    pcall(function()
+        soundIdChangedConn = sound:GetPropertyChangedSignal("SoundId"):Connect(function()
+            scanWakeFlag = true
+        end)
+    end)
+end
+
+local function getCachedAssetName(assetId)
+    if not assetId then return "" end
+    local cached = productInfoCache[assetId]
+    if cached ~= nil then return cached end
+    local info = safeCall(function()
+        return MarketplaceService:GetProductInfo(assetId, Enum.InfoType.Asset)
+    end)
+    local name = (info and info.Name) and tostring(info.Name) or ""
+    if name ~= "" then
+        productInfoCache[assetId] = name
+    end
+    return name
+end
+
+local function triggerSongScan(sound, currentId, currentKey, guiTitleNow, guiArtistNow, isGuiUpdate)
+    activeSound = sound
+    activeSoundId = currentId
+    activeSoundKey = currentKey
+    lastGuiSig = guiTitleNow .. "\1" .. guiArtistNow
+    lastSoundName = tostring(sound.Name or "")
+    lastScanFailed = false
+    overlayLastKey = ""
+
+    attachSoundWatcher(sound)
+
+    if not isMutedLocally then
+        local okVol, v = pcall(function() return sound.Volume end)
+        if okVol and v and v > 0 then
+            originalVolume = v
+        end
+    end
+
+    scanToken += 1
+    local thisToken = scanToken
+
+    activeItem = nil
+    lyrics = {}
+    currentIndex = 0
+    lastSentLine = ""
+    manualSpeedOverride, autoSpeedSynced, isAutoRatioActive = false, false, false
+    lyricSpeed, syncOffset = 1.00, 0.00
+    updateSyncText()
+
+    progBarFill.Size = UDim2.new(0, 0, 1, 0)
+    islandProgFill.Size = UDim2.new(0, 0, 1, 0)
+    cardPacingFill.Size = UDim2.new(0, 0, 1, 0)
+    subPacingFill.Size = UDim2.new(0, 0, 1, 0)
+    timeCurrentLbl.Text = "00:00"
+    timeTotalLbl.Text = "00:00"
+
+    updateDisplayedLyric("", "Mendeteksi lagu...", "", "", "", false)
+    status.Text = isGuiUpdate and "Lagu berubah, memuat ulang..." or "Membaca metadata audio..."
+
+    task.spawn(function()
+        pcall(function()
+            task.wait(isGuiUpdate and 0.15 or 0.4)
+            if scanToken ~= thisToken or not sound or not sound.Parent then return end
+
+            local targetId = currentId
+            local guiTitle, guiArtist = getInGameMusicGuiTitle()
+            if scanToken ~= thisToken then return end
+            lastGuiSig = guiTitle .. "\1" .. guiArtist
+
+            local rawName = (sound.Name ~= "Sound" and sound.Name ~= "Hawk909LocalAudio") and sound.Name or ""
+            local assetId = tonumber(targetId and targetId:match("%d+"))
+            if assetId then
+                local assetName = getCachedAssetName(assetId)
+                if scanToken ~= thisToken then return end
+                if assetName ~= "" then
+                    rawName = assetName
+                end
+            end
+
+            local cleanedRaw = cleanSongName(rawName)
+            local aggressiveRaw = getAggressiveName(rawName)
+
+            local displayQuery = ""
+            if guiTitle ~= "" and guiArtist ~= "" then
+                displayQuery = guiTitle .. " " .. guiArtist
+            elseif guiTitle ~= "" then
+                displayQuery = guiTitle
+            elseif cleanedRaw ~= "" then
+                displayQuery = cleanedRaw
+            else
+                displayQuery = rawName
+            end
+
+            if displayQuery ~= "" then
+                searchBox.Text = displayQuery
+                doSearch(displayQuery, { guiTitle, cleanedRaw, aggressiveRaw, rawName })
+            else
+                lastScanFailed = true
+                lastRetryAt = os.clock() + 2.5
+                searchBox.Text = ""
+                status.Text = "Audio ID: " .. tostring(assetId or "Custom") .. " (Cari manual)"
+                updateDisplayedLyric("", "Judul lagu tidak terdeteksi.", "", "", "", false)
+            end
+        end)
+    end)
 end
 
 task.spawn(function()
     while gui.Parent do
-        local sound = findSound()
-        local currentId = sound and sound.SoundId or nil
+        local okLoop = pcall(function()
+            local sound = findSound()
+            local currentId = sound and tostring(sound.SoundId or "") or ""
+            local currentKey = sound and normalizeSoundKey(currentId) or ""
+            local guiTitle, guiArtist = getInGameMusicGuiTitle()
+            local guiSig = guiTitle .. "\1" .. guiArtist
 
-        if sound and (sound ~= activeSound or currentId ~= activeSoundId) then
-            activeSound = sound
-            activeSoundId = currentId
-            if not isMutedLocally then
-                originalVolume = sound.Volume > 0 and sound.Volume or 0.5
+            if sound then
+                local soundName = tostring(sound.Name or "")
+                local isNewSound = (sound ~= activeSound)
+                local isNewId = (currentKey ~= activeSoundKey)
+                -- Deteksi juga jika lagu berganti lewat MusicGUI atau nama Sound (meskipun Sound object & SoundId sama!)
+                local isNewGui = (guiTitle ~= "" and guiSig ~= lastGuiSig)
+                local isNewName = (not isNewSound and soundName ~= "" and soundName ~= "Sound" and soundName ~= "Hawk909LocalAudio" and soundName ~= lastSoundName)
+                local shouldRetry = (lastScanFailed and os.clock() >= lastRetryAt)
+
+                if isNewSound or isNewId or isNewGui or isNewName or shouldRetry then
+                    triggerSongScan(sound, currentId, currentKey, guiTitle, guiArtist, isNewGui and not isNewSound and not isNewId)
+                end
+            elseif activeSound then
+                -- Pastikan benar-benar berhenti (hindari kedip sesaat saat transisi lagu)
+                disconnectSoundWatcher()
+                overlayStop()
+                scanToken += 1
+                activeSound, activeSoundId, activeSoundKey = nil, nil, ""
+                activeItem = nil
+                lyrics = {}
+                currentIndex = 0
+                lastGuiSig = ""
+                lastSoundName = ""
+                lastScanFailed = false
+                status.Text = "Menunggu musik diputar..."
+                progBarFill.Size = UDim2.new(0, 0, 1, 0)
+                islandProgFill.Size = UDim2.new(0, 0, 1, 0)
+                cardPacingFill.Size = UDim2.new(0, 0, 1, 0)
+                subPacingFill.Size = UDim2.new(0, 0, 1, 0)
+                timeCurrentLbl.Text = "00:00"
+                timeTotalLbl.Text = "00:00"
             end
-            scanToken += 1
-            local thisToken = scanToken
+        end)
 
-            activeItem = nil
-            lyrics = {}
-            currentIndex = 0
-            lastSentLine = ""
-            manualSpeedOverride, autoSpeedSynced, isAutoRatioActive = false, false, false
-            lyricSpeed, syncOffset = 1.00, 0.00
-            updateSyncText()
-
-            progBarFill.Size = UDim2.new(0, 0, 1, 0)
-            islandProgFill.Size = UDim2.new(0, 0, 1, 0)
-            cardPacingFill.Size = UDim2.new(0, 0, 1, 0)
-            subPacingFill.Size = UDim2.new(0, 0, 1, 0)
-            timeCurrentLbl.Text = "00:00"
-            timeTotalLbl.Text = "00:00"
-
-            updateDisplayedLyric("", "Mendeteksi lagu...", "", "", "", false)
-            status.Text = "Membaca metadata audio..."
-
-            task.spawn(function()
-                task.wait(0.5)
-                if scanToken ~= thisToken or not sound or not sound.Parent then return end
-
-                local guiTitle, guiArtist = getInGameMusicGuiTitle()
-                local rawName = (sound.Name ~= "Sound" and sound.Name ~= "Hawk909LocalAudio") and sound.Name or ""
-
-                local assetId = tonumber(activeSoundId and activeSoundId:match("%d+"))
-                if assetId then
-                    local info = safeCall(function()
-                        return MarketplaceService:GetProductInfo(assetId, Enum.InfoType.Asset)
-                    end)
-                    if info and info.Name then rawName = info.Name end
-                end
-
-                local cleanedRaw = cleanSongName(rawName)
-                local aggressiveRaw = getAggressiveName(rawName)
-
-                local displayQuery = ""
-                if guiTitle ~= "" and guiArtist ~= "" then
-                    displayQuery = guiTitle .. " " .. guiArtist
-                elseif guiTitle ~= "" then
-                    displayQuery = guiTitle
-                elseif cleanedRaw ~= "" then
-                    displayQuery = cleanedRaw
-                else
-                    displayQuery = rawName
-                end
-
-                if displayQuery ~= "" then
-                    searchBox.Text = displayQuery
-                    doSearch(displayQuery, {guiTitle, cleanedRaw, aggressiveRaw, rawName})
-                else
-                    searchBox.Text = ""
-                    status.Text = "Audio ID: " .. tostring(assetId or "Custom") .. " (Cari manual)"
-                    updateDisplayedLyric("", "Judul lagu tidak terdeteksi.", "", "", "", false)
-                end
-            end)
-        elseif not sound and activeSound then
-            overlayStop()
-            activeSound, activeSoundId = nil, nil
-            status.Text = "Menunggu musik diputar..."
-            progBarFill.Size = UDim2.new(0, 0, 1, 0)
-            islandProgFill.Size = UDim2.new(0, 0, 1, 0)
-            cardPacingFill.Size = UDim2.new(0, 0, 1, 0)
-            subPacingFill.Size = UDim2.new(0, 0, 1, 0)
-            timeCurrentLbl.Text = "00:00"
-            timeTotalLbl.Text = "00:00"
+        -- Loop tidak akan pernah mati diam-diam walaupun terjadi error sementara di Roblox
+        if not okLoop then
+            task.wait(0.5)
+        elseif scanWakeFlag then
+            scanWakeFlag = false
+            task.wait(0.1)
+        else
+            task.wait(0.45)
         end
-        task.wait(0.8)
     end
+    disconnectSoundWatcher()
 end)
 
 RunService.RenderStepped:Connect(function(dt)
