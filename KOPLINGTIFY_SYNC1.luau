@@ -257,6 +257,160 @@ local function httpGet(url)
     return (ok and type(res) == "string" and res ~= "") and res or nil
 end
 
+-- ======================== BRIDGE KE REALTIME LYRICS OVERLAY (OBS / TIKTOK) ========================
+local OVERLAY_BRIDGE_ENABLED = (_G.KOPLINGTIFY_OVERLAY_BRIDGE ~= false)
+local OVERLAY_SERVER_URL = tostring(_G.LYRICS_OVERLAY_URL or "http://127.0.0.1:8765"):gsub("/+$", "")
+local OVERLAY_ENDPOINT = OVERLAY_SERVER_URL .. "/api/roblox"
+local overlayRequest = nil
+if type(request) == "function" then
+    overlayRequest = request
+elseif type(http_request) == "function" then
+    overlayRequest = http_request
+elseif syn and type(syn.request) == "function" then
+    overlayRequest = syn.request
+elseif fluxus and type(fluxus.request) == "function" then
+    overlayRequest = fluxus.request
+elseif http and type(http.request) == "function" then
+    overlayRequest = http.request
+end
+
+local overlayBackoffUntil = 0
+local overlayLastPushAt = 0
+local overlayLastKey = ""
+local overlayWasActive = false
+
+local function overlaySendHttp(method, bodyJson)
+    if not OVERLAY_BRIDGE_ENABLED then return false end
+    local ok = false
+    if overlayRequest then
+        ok = pcall(function()
+            local res = overlayRequest({
+                Url = OVERLAY_ENDPOINT,
+                Method = method,
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = bodyJson,
+            })
+            if res and res.StatusCode and (res.StatusCode < 200 or res.StatusCode >= 300) then
+                error("HTTP " .. tostring(res.StatusCode))
+            end
+        end)
+    else
+        ok = pcall(function()
+            HttpService:RequestAsync({
+                Url = OVERLAY_ENDPOINT,
+                Method = method,
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = bodyJson,
+            })
+        end)
+    end
+    return ok
+end
+
+local function overlayStop()
+    if not overlayWasActive then return end
+    overlayWasActive = false
+    overlayLastKey = ""
+    task.spawn(function()
+        overlaySendHttp("DELETE", "{}")
+    end)
+end
+
+local function pushOverlaySnapshot(force)
+    if not OVERLAY_BRIDGE_ENABLED then return end
+    local now = os.clock()
+    if now < overlayBackoffUntil and not force then return end
+    if not activeSound or not activeSound.Parent or not activeSound.IsPlaying then
+        overlayStop()
+        return
+    end
+
+    local prevTxt, currTxt, nextTxt = "", "", ""
+    local prevTr, currTr, nextTr, romTxt = "", "", "", ""
+    if currentIndex > 0 and lyrics[currentIndex] then
+        local p = 1
+        while lyrics[currentIndex - p] and lyrics[currentIndex - p].Text == "" do p += 1 end
+        local n = 1
+        while lyrics[currentIndex + n] and lyrics[currentIndex + n].Text == "" do n += 1 end
+
+        local prevObj = lyrics[currentIndex - p]
+        local currObj = lyrics[currentIndex]
+        local nextObj = lyrics[currentIndex + n]
+
+        prevTxt = prevObj and prevObj.Text or ""
+        currTxt = (currObj.Text ~= "" and currObj.Text) or "♪"
+        nextTxt = nextObj and nextObj.Text or ""
+        if translateEnabled then
+            prevTr = (prevObj and prevObj.Trans) or ""
+            currTr = currObj.Trans or ""
+            nextTr = (nextObj and nextObj.Trans) or ""
+        end
+        if romanizeEnabled then
+            romTxt = currObj.Rom or ""
+        end
+    end
+
+    local title = (activeItem and activeItem.Title) or ""
+    local artist = (activeItem and activeItem.Artist) or ""
+    local dur = tonumber(activeSound.TimeLength) or 0
+    if dur <= 0 and activeItem and tonumber(activeItem.Duration) then
+        dur = tonumber(activeItem.Duration) or 0
+    end
+
+    local key = table.concat({
+        tostring(activeSoundId or ""),
+        title, artist,
+        prevTxt, currTxt, nextTxt,
+        prevTr, currTr, nextTr, romTxt,
+        string.format("%.2f", tonumber(lyricSpeed) or 1.0),
+        string.format("%.2f", tonumber(syncOffset) or 0.0),
+    }, "\1")
+
+    if not force and key == overlayLastKey and (now - overlayLastPushAt) < 0.40 then
+        return
+    end
+
+    overlayLastKey = key
+    overlayLastPushAt = now
+    overlayWasActive = true
+
+    local payload = {
+        source = "koplingfy",
+        direct_lyrics = true,
+        title = title,
+        artist = artist,
+        sound_id = tostring(activeSoundId or ""),
+        position = tonumber(activeSound.TimePosition) or 0,
+        duration = dur,
+        speed = tonumber(lyricSpeed) or 1.0,
+        offset = tonumber(syncOffset) or 0.0,
+        playing = true,
+        has_lyrics = #lyrics > 0,
+        previous = prevTxt,
+        current = currTxt,
+        next = nextTxt,
+        previous_translation = prevTr,
+        current_translation = currTr,
+        next_translation = nextTr,
+        romanization = romTxt,
+    }
+
+    local encodedOk, body = pcall(function()
+        return HttpService:JSONEncode(payload)
+    end)
+    if not encodedOk or not body then return end
+
+    task.spawn(function()
+        local ok = overlaySendHttp("POST", body)
+        if not ok then
+            -- Backoff 5 detik jika server overlay lokal belum dinyalakan (tidak mengganggu Roblox)
+            overlayBackoffUntil = os.clock() + 5.0
+        else
+            overlayBackoffUntil = 0
+        end
+    end)
+end
+
 local function formatTime(seconds)
     seconds = math.max(0, math.floor(tonumber(seconds) or 0))
     return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
@@ -468,6 +622,7 @@ muteBtn.MouseButton1Click:Connect(function()
 end)
 
 closeBtn.MouseButton1Click:Connect(function()
+    overlayStop()
     if isMutedLocally and activeSound then activeSound.Volume = originalVolume end
     if WorldController and WorldController.Cleanup then
         WorldController.Cleanup()
@@ -1154,6 +1309,7 @@ local function activateResult(item, selectedBtn)
     if (translateEnabled or romanizeEnabled) and #lyrics > 0 then
         prefetchTranslations(lyrics, transToken)
     end
+    pushOverlaySnapshot(true)
 end
 
 local function showResults(items)
@@ -1314,6 +1470,7 @@ task.spawn(function()
                 end
             end)
         elseif not sound and activeSound then
+            overlayStop()
             activeSound, activeSoundId = nil, nil
             status.Text = "Menunggu musik diputar..."
             progBarFill.Size = UDim2.new(0, 0, 1, 0)
@@ -1335,7 +1492,12 @@ RunService.RenderStepped:Connect(function(dt)
 end)
 
 RunService.Heartbeat:Connect(function()
-    if not gui.Parent or not activeSound or not activeSound.IsPlaying then return end
+    if not gui.Parent or not activeSound or not activeSound.IsPlaying then
+        if activeSound and not activeSound.IsPlaying then
+            overlayStop()
+        end
+        return
+    end
 
     if isMutedLocally then activeSound.Volume = 0 end
 
@@ -1401,11 +1563,13 @@ RunService.Heartbeat:Connect(function()
                 line.Rom = rm
                 if currentIndex == found then
                     refreshCurrentLyricDisplay(false)
+                    pushOverlaySnapshot(true)
                 end
             end)
         end
 
         updateDisplayedLyric(prevTxt, currTxt, nextTxt, line.Trans or "", line.Rom or "", true)
+        pushOverlaySnapshot(true)
 
         if autoChat and text ~= "" then
             local rawPayload = buildRawChatLine(text, line.Trans, line.Rom)
@@ -1414,6 +1578,8 @@ RunService.Heartbeat:Connect(function()
                 sendChat(rawPayload)
             end
         end
+    else
+        pushOverlaySnapshot(false)
     end
 end)
 
