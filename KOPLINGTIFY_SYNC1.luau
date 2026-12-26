@@ -88,7 +88,15 @@ local WorldOk, WorldModule = pcall(function()
     return Modules.World or loadstring(game:HttpGet(REPO_BASE .. "KOPLINGTIFY_WORLD.luau"))()
 end)
 
+-- Pastikan instance lama ditutup bersih (hentikan loop, koneksi, World/Kamera & GUI lama)
+if type(_G.KoplingtifyCleanup) == "function" then
+    pcall(_G.KoplingtifyCleanup)
+end
+
 local UI = UIModule.Create({SubPalette = subPalette})
+local isAlive = true
+local msgConn, renderConn, heartbeatConn = nil, nil, nil
+local cleanupKoplingtify = nil
 
 local gui = UI.Gui
 local main = UI.Main
@@ -622,12 +630,16 @@ muteBtn.MouseButton1Click:Connect(function()
 end)
 
 closeBtn.MouseButton1Click:Connect(function()
-    overlayStop()
-    if isMutedLocally and activeSound then activeSound.Volume = originalVolume end
-    if WorldController and WorldController.Cleanup then
-        WorldController.Cleanup()
+    if cleanupKoplingtify then
+        cleanupKoplingtify()
+    else
+        overlayStop()
+        if isMutedLocally and activeSound then activeSound.Volume = originalVolume end
+        if WorldController and WorldController.Cleanup then
+            WorldController.Cleanup()
+        end
+        gui:Destroy()
     end
-    gui:Destroy()
 end)
 
 -- ======================== MESIN TRANSLATE ALAMI (NATURAL LYRIC POLISHER) ========================
@@ -1025,8 +1037,8 @@ local function sendChat(rawMessage)
 end
 
 pcall(function()
-    TextChatService.MessageReceived:Connect(function(chatMessage)
-        if not gui.Parent then return end
+    msgConn = TextChatService.MessageReceived:Connect(function(chatMessage)
+        if not isAlive or not gui.Parent then return end
         local source = chatMessage.TextSource
         if source and source.UserId == player.UserId then
             local finalText = tostring(chatMessage.Text or "")
@@ -1556,7 +1568,7 @@ local function triggerSongScan(sound, currentId, currentKey, guiTitleNow, guiArt
 end
 
 task.spawn(function()
-    while gui.Parent do
+    while isAlive and gui.Parent do
         local okLoop = pcall(function()
             local sound = findSound()
             local currentId = sound and tostring(sound.SoundId or "") or ""
@@ -1611,15 +1623,15 @@ task.spawn(function()
     disconnectSoundWatcher()
 end)
 
-RunService.RenderStepped:Connect(function(dt)
-    if not gui.Parent then return end
+renderConn = RunService.RenderStepped:Connect(function(dt)
+    if not isAlive or not gui.Parent then return end
     if isMinimized and activeSound and activeSound.IsPlaying then
         islandDisc.Rotation = (islandDisc.Rotation + dt * 90) % 360
     end
 end)
 
-RunService.Heartbeat:Connect(function()
-    if not gui.Parent or not activeSound or not activeSound.IsPlaying then
+heartbeatConn = RunService.Heartbeat:Connect(function()
+    if not isAlive or not gui.Parent or not activeSound or not activeSound.IsPlaying then
         if activeSound and not activeSound.IsPlaying then
             overlayStop()
         end
@@ -1709,6 +1721,31 @@ RunService.Heartbeat:Connect(function()
         pushOverlaySnapshot(false)
     end
 end)
+
+cleanupKoplingtify = function()
+    if not isAlive then return end
+    isAlive = false
+    scanToken += 1
+    transToken += 1
+    pcall(disconnectSoundWatcher)
+    if msgConn then pcall(function() msgConn:Disconnect() end); msgConn = nil end
+    if renderConn then pcall(function() renderConn:Disconnect() end); renderConn = nil end
+    if heartbeatConn then pcall(function() heartbeatConn:Disconnect() end); heartbeatConn = nil end
+    pcall(overlayStop)
+    if isMutedLocally and activeSound then
+        pcall(function() activeSound.Volume = originalVolume end)
+    end
+    if WorldController and WorldController.Cleanup then
+        pcall(WorldController.Cleanup)
+    end
+    pcall(function()
+        if gui and gui.Parent then gui:Destroy() end
+    end)
+    if _G.KoplingtifyCleanup == cleanupKoplingtify then
+        _G.KoplingtifyCleanup = nil
+    end
+end
+_G.KoplingtifyCleanup = cleanupKoplingtify
 
 applySubtitleStyle()
 showToast("Koplingtify Lite v2.5 (Natural Translate) siap!")

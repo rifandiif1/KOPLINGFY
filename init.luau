@@ -18,6 +18,18 @@ local function getSafeParent()
     return player:WaitForChild("PlayerGui")
 end
 
+-- Tutup instance KOPLINGTIFY lama (beserta koneksi, loop, splash & overlay) sebelum menjalankan yang baru
+if type(_G.KoplingtifyCleanup) == "function" then
+    pcall(_G.KoplingtifyCleanup)
+end
+pcall(function()
+    local parent = getSafeParent()
+    local oldSplash = parent and parent:FindFirstChild("KoplingtifySplash")
+    if oldSplash then oldSplash:Destroy() end
+    local oldGui = parent and parent:FindFirstChild("KoplingtifyLite")
+    if oldGui then oldGui:Destroy() end
+end)
+
 local splashGui = Instance.new("ScreenGui")
 splashGui.Name = "KoplingtifySplash"
 splashGui.ResetOnSpawn = false
